@@ -1,0 +1,8 @@
+﻿.venv/
+__pycache__/
+*.log
+*.db*
+*.tmp
+.env*
+browser_profile/
+spaces/

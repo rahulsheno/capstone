@@ -1,0 +1,26 @@
+#lightMarker {color:#182231;}
+* {color:#182231;}
+Desk,QStackedWidget,#chat,#rail,QDialog,QMessageBox,QFrame#searchCard {background:#ffffff;}
+#sidebar {border-right:1px solid #dde2ea;}
+#brand,#preferences,#prefNav,QPushButton#tool:hover,#composer,#round,QLineEdit,QPushButton#plain,#incoming,QMenu,QComboBox {background:#f1f3f6;}
+#small,#event,#status,#caption,#category,#hitDetail,#prefInfo,#prefHeading {color:#576272;}
+QFrame#prefGroup {background:white;}
+QFrame#prefLine {background:#e4e7ec;}
+QFrame#preferences QComboBox,QFrame#preferences QPushButton#prefClose {background:#e4e7ec;color:#20242b;}
+QPushButton#prefLink {color:#0059bb;}
+QMenu::item:selected,QPushButton:hover,QPushButton#railButton:checked,QPushButton#recent:checked,QPushButton#prefTab:checked {background:#dae4f6;}
+#review,#card {background:#f4f7fc;border:1px solid #dfe5ee;}
+QLineEdit {border:1px solid #dce1e8;}
+#matches::item:selected,#matches::item:hover,QListWidget::item:selected,QListWidget::item:hover,#outgoing {background:#e6efff;color:#1a2b4c;}
+QPushButton#send,QPushButton#primary,QToolTip {color:white;}
+QComboBox QAbstractItemView {background:white;color:#162031;}
+QFrame#preferences {background:#f1f3f6;} QPushButton#prefTab:hover {background:#e1e7f2;} QFrame#prefGroup QComboBox {background:#e8ebf2;color:#27344b;}
+
+#brand {color:#323b4a;background:transparent;}
+#welcomeTitle {color:#171c26;}
+#welcomeSub {color:#626b7a;}
+#composer {background:#f2f4f7;border:1px solid #d5dbe4;}
+#incoming {background:#f4f6f9;border:1px solid #e1e6ee;}
+#outgoing {background:#e3eefc;border:1px solid #c9ddf8;}
+QPushButton#chip {background:#f3f5f8;border:1px solid #d7dde6;color:#27303f;}
+QPushButton#chip:hover {background:#e8ecf2;border-color:#bcc5d3;color:#111722;}
