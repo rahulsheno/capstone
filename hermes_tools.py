@@ -108,6 +108,44 @@ def parse_ddg_html(html, limit=6):
     return cleaned
 
 
+def parse_rss_search(xml_text, limit=5):
+    """Parse public RSS search feeds (e.g. Bing Search RSS or Google News RSS) cleanly."""
+    import html
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(str(xml_text or ""))
+    results = []
+    for item in root.findall(".//item"):
+        title = " ".join((item.findtext("title") or "").split())
+        url = (item.findtext("link") or "").strip()
+        pub = " ".join((item.findtext("pubDate") or "").split())
+        desc_raw = item.findtext("description") or ""
+        desc = " ".join(re.sub(r"<[^>]+>", " ", html.unescape(desc_raw)).split())
+        src = " ".join((item.findtext("source") or "").split())
+        if not title or not url.startswith(("https://", "http://")):
+            continue
+        meta = " · ".join(p for p in (src, pub) if p)
+        snippet = (f"[{meta}] " if meta else "") + desc
+        results.append({"title": title, "url": url, "snippet": snippet[:280]})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _fetch_rss(host, path, limit=5, timeout=8):
+    conn = http.client.HTTPSConnection(host, 443, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"User-Agent": "LumenDesktop/0.3 (local-assistant)"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return []
+        raw = resp.read(600_000).decode("utf-8", errors="replace")
+        return parse_rss_search(raw, limit=limit)
+    except Exception:
+        return []
+    finally:
+        conn.close()
+
+
 def web_search(query, limit=6, timeout=15):
     """Fast CAPTCHA-free web search via DuckDuckGo HTML endpoint."""
     query = str(query).strip()
@@ -123,7 +161,15 @@ def web_search(query, limit=6, timeout=15):
         resp = conn.getresponse()
         body = resp.read(1_000_000).decode("utf-8", errors="replace")
         if resp.status != 200:
-            # Try Wikipedia OpenSearch for factual queries instead of failing hard on DDG 202
+            # Fallback to CAPTCHA-free public RSS feeds (Google News RSS for live/news queries, Bing Search RSS for general web, then Wikipedia).
+            combined = []
+            if re.search(r"\b(news|today|latest|recent|stock|earnings|price|headline|update)\b", query, re.I):
+                combined.extend(_fetch_rss("news.google.com", f"/rss/search?q={quote_plus(query)}&hl=en-US&gl=US&ceid=US:en", limit=limit, timeout=timeout))
+            if len(combined) < limit:
+                combined.extend(_fetch_rss("www.bing.com", f"/search?q={quote_plus(query)}&format=rss", limit=max(1, limit - len(combined)), timeout=timeout))
+            if combined:
+                out = [f"{i}. {r['title']}\n   {r['url']}\n   {r['snippet']}" for i, r in enumerate(combined[:limit], 1)]
+                return "\n".join(out)
             wconn = http.client.HTTPSConnection("en.wikipedia.org", 443, timeout=timeout)
             try:
                 wconn.request("GET", f"/w/api.php?action=opensearch&search={quote_plus(query)}&limit={limit}&format=json",
@@ -133,7 +179,7 @@ def web_search(query, limit=6, timeout=15):
                     wdata = json.loads(wr.read(300_000).decode("utf-8", errors="replace"))
                     if len(wdata) >= 4 and wdata[1]:
                         out = [f"{i}. {t}\n   {u}\n   {d}" for i, (t, d, u) in enumerate(zip(wdata[1], wdata[2], wdata[3]), 1)]
-                        return "(DuckDuckGo rate-limited; Wikipedia results)\n" + "\n".join(out)
+                        return "(Wikipedia results)\n" + "\n".join(out)
             except Exception:
                 pass
             finally:

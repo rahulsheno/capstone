@@ -267,6 +267,11 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(results[0]["title"], "KFC India")
         self.assertEqual(results[0]["url"], "https://online.kfc.co.in/")
         self.assertIn("Order KFC", results[0]["snippet"])
+        rss = """<rss><channel><item><title>Micron Earnings Beat</title><link>https://example.com/mu</link><pubDate>Wed, 30 Dec 2026 12:00:00 GMT</pubDate><description>&lt;b&gt;Strong HBM demand&lt;/b&gt;</description></item></channel></rss>"""
+        rss_items = hermes_tools.parse_rss_search(rss)
+        self.assertEqual(len(rss_items), 1)
+        self.assertEqual(rss_items[0]["title"], "Micron Earnings Beat")
+        self.assertIn("Strong HBM demand", rss_items[0]["snippet"])
 
         # 3. HTML to text stripping scripts/styles
         txt = hermes_tools.html_to_text("<html><script>bad()</script><body><h1>Hello</h1><p>World</p></body></html>")
