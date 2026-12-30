@@ -211,12 +211,20 @@ def chat_tools(messages, tools=None, model=DEFAULT_MODEL, api_key=None, store=No
             if content:
                 system_parts.append({"text": content})
         elif role == "assistant":
+            raw_parts = msg.get("_gemini_parts")
+            if isinstance(raw_parts, list) and raw_parts:
+                contents.append({"role": "model", "parts": raw_parts})
+                continue
             parts = []
             if content:
                 parts.append({"text": content})
             for call in msg.get("tool_calls") or []:
                 fn = call.get("function") or {}
-                parts.append({"functionCall": {"name": fn.get("name", ""), "args": fn.get("arguments") or {}}})
+                part = {"functionCall": {"name": fn.get("name", ""), "args": fn.get("arguments") or {}}}
+                sig = call.get("thoughtSignature") or call.get("thought_signature")
+                if sig:
+                    part["thoughtSignature"] = sig
+                parts.append(part)
             if parts:
                 contents.append({"role": "model", "parts": parts})
         elif role == "tool":
@@ -229,7 +237,11 @@ def chat_tools(messages, tools=None, model=DEFAULT_MODEL, api_key=None, store=No
                         if calls:
                             fn_name = calls[-1]
                             break
-            contents.append({"role": "user", "parts": [{"functionResponse": {"name": fn_name, "response": {"result": content}}}]})
+            fr_part = {"functionResponse": {"name": fn_name, "response": {"result": content}}}
+            if contents and contents[-1]["role"] == "user" and any("functionResponse" in p for p in contents[-1]["parts"]):
+                contents[-1]["parts"].append(fr_part)
+            else:
+                contents.append({"role": "user", "parts": [fr_part]})
         else:
             contents.append({"role": "user", "parts": [{"text": content}]})
 
@@ -251,12 +263,18 @@ def chat_tools(messages, tools=None, model=DEFAULT_MODEL, api_key=None, store=No
     texts = []
     tool_calls = []
     for p in parts:
-        if "text" in p:
+        if "text" in p and not p.get("thought"):
             texts.append(str(p["text"]))
         elif "functionCall" in p:
             fc = p["functionCall"]
-            tool_calls.append({"function": {"name": fc.get("name", ""), "arguments": fc.get("args") or {}}})
+            tc = {"function": {"name": fc.get("name", ""), "arguments": fc.get("args") or {}}}
+            sig = p.get("thoughtSignature") or p.get("thought_signature")
+            if sig:
+                tc["thoughtSignature"] = sig
+            tool_calls.append(tc)
     out = {"role": "assistant", "content": "".join(texts).strip()}
     if tool_calls:
         out["tool_calls"] = tool_calls
+    if parts:
+        out["_gemini_parts"] = parts
     return out

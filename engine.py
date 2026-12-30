@@ -14,7 +14,7 @@ from playwright.sync_api import Error as BrowserError
 from browser_access import (AccessIssue,ManualHandoff,launch_managed,inspect_page,
                             can_handoff,open_regular,same_endpoint)
 from core import (Store, LOCAL, CLOUD, checked_url, parse, propose, infer, infer_stream,
-                  validate, abstract_prompt, reorder, check_dependencies, clock_context)
+                  validate, abstract_prompt, reorder, check_dependencies, clock_context, ACTIONS)
 
 
 class Cancelled(Exception):
@@ -94,7 +94,9 @@ class Engine:
         self.options = prefs.load(self.store)
 
     def answer(self,gate,prompt):
-        prompt = clock_context() + "\n" + prompt
+        import persona_memory
+        persona = persona_memory.build_prompt_context(self.home, files=("IDENTITY.md", "SOUL.md", "USER.md"), max_chars=1800)
+        prompt = clock_context() + ("\n" + persona if persona else "") + "\n\n" + prompt
         language=self.options["language"]
         if language!="Automatic":
             prompt=f"Respond in {language}.\n"+prompt
@@ -353,6 +355,8 @@ class Engine:
                 embed_model=self.options.get("embed_model", DEFAULT_EMBED),
                 use_ollama=bool(self.options.get("local_ai", True)),
             )
+            import persona_memory
+            persona_memory.append_fact(self.home, arg, "MEMORY.md")
             return "Saved locally"
         if op == "recall":
             return "\n".join(v for _, v in self.store.items("memory")) or "Memory is empty."
@@ -414,8 +418,8 @@ class Engine:
                     from agent import run_agent
                     provider = "Gemini API" if use_gemini else "Ollama"
                     record(f"Running Adaptive Agent · {provider} ({active_model})")
-                    answer, executed = run_agent(self, task, gate, record)
-                    plan = executed or None
+                    answer, executed = run_agent(self, task, gate, record, thread_id=thread_id)
+                    plan = [step for step in executed if step[0] in ACTIONS] or None
                     record("Model output · review for accuracy\n" + answer)
                     status = "Complete"
                     return

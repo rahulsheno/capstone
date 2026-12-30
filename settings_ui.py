@@ -17,7 +17,7 @@ from core import ACTIONS,LOCAL,CLOUD,list_models
 from preferences import persist,DEFAULTS,DATA,export_data,import_memory
 
 TABS={"General":"settings","Browser":"globe","Connectors":"plug","Computer use":"desktop",
-      "File system access":"doc","Dictation":"mic","Wallet":"wallet","Secure store":"shield",
+      "Memory files":"memory","File system access":"doc","Dictation":"mic","Wallet":"wallet","Secure store":"shield",
       "Permissions":"hand","Messaging channels":"talk","Devices":"devices","Data controls":"lock",
       "Help & support":"help","Legal info":"goals"}
 SWATCHES=["#146ed9","#1892ff","#8250c8","#cb1472","#b85a0c","#477816","#846958","#586479"]
@@ -431,6 +431,39 @@ class Settings(QDialog):
         self.action("Computer control","Manage",lambda:self.show_page("Permissions"),"Ask every time")
         self.blocks("blocked_apps","app")
         self.info("Blocks supported agent actions by executable name. Changing the list closes Lumen’s browser. This is not a Windows-wide restriction.")
+
+    def memory_files(self):
+        import persona_memory
+        from PySide6.QtWidgets import QPlainTextEdit
+        base = persona_memory.ensure_files(self.desk.directory)
+        self.heading("Persona & Memory Files")
+        self.info("Editable Markdown files loaded by Lumen's agent. Similar to Muse/Hermes Memory.md, Soul.md, Identity.md, User.md, and Interests.md.")
+        self.action("Memory folder","Open",lambda:os.startfile(str(base)),str(base))
+        def edit_md(fname):
+            dlg = QDialog(self)
+            dlg.setWindowTitle(fname)
+            dlg.resize(620, 480)
+            lay = box(dlg, margin=16, gap=10)
+            lay.addWidget(label(fname, "section"))
+            lay.addWidget(label(persona_memory.MEMORY_FILES[fname][0], "small"))
+            editor = QPlainTextEdit(persona_memory.read_memory_file(self.desk.directory, fname))
+            editor.setStyleSheet("font-family: Consolas, monospace; font-size: 13px; background:#202124; border:1px solid #3a3b3f; border-radius:10px; padding:8px;")
+            lay.addWidget(editor, 1)
+            row = box(horizontal=True, gap=8)
+            def do_reset():
+                if confirm(dlg, "Reset file", f"Reset {fname} to its default template?"):
+                    editor.setPlainText(persona_memory.MEMORY_FILES[fname][1])
+            row.addWidget(button("Reset default", do_reset, None, "danger"))
+            row.addStretch()
+            row.addWidget(button("Cancel", dlg.reject, None, "plain"))
+            def do_save():
+                persona_memory.write_memory_file(self.desk.directory, fname, editor.toPlainText())
+                dlg.accept()
+            row.addWidget(button("Save", do_save, None, "primary"))
+            lay.addLayout(row)
+            dlg.exec()
+        for fname, (desc, _) in persona_memory.MEMORY_FILES.items():
+            self.action(fname, "Edit", lambda f=fname: edit_md(f), desc)
 
     def file_system_access(self):
         self.toggle("File access","files","Applies to Library files, notes and folder commands. Lumen still reads its database.")

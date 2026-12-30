@@ -586,7 +586,7 @@ class Desk(DesktopOptions,Workspace,QWidget):
         if not task:
             self.input.setFocus()
             return
-        kind=classify_intent(task, self.prefs) if self.saved is None else None
+        kind=classify_intent(task, self.prefs) if (self.saved is None and not self.prefs.get("agent_mode")) else None
         if kind:
             self.guided(kind,task)
             return

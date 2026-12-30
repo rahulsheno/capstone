@@ -27,7 +27,7 @@ SNAPSHOT_JS = """(limit) => {
     return '';
   };
   const els = Array.from(document.querySelectorAll(
-    'input, select, textarea, button, a[href], [role="button"], [role="link"], [role="combobox"], [role="textbox"]'
+    'input, select, textarea, button, a[href], [role="button"], [role="link"], [role="combobox"], [role="textbox"], [role="option"], [role="gridcell"], [role="tab"], [role="menuitem"], [role="radio"], [role="checkbox"]'
   ));
   const out = [];
   for (const el of els) {
@@ -59,7 +59,7 @@ SNAPSHOT_JS = """(limit) => {
 }"""
 
 
-def snapshot_page(page, limit=60):
+def snapshot_page(page, limit=90):
     """Return a safe, compact list of visible interactive DOM controls."""
     controls = page.evaluate(SNAPSHOT_JS, limit)
     if not isinstance(controls, list):
@@ -96,13 +96,17 @@ def _locate_control(page, item):
         loc = page.get_by_placeholder(placeholder, exact=True)
         if loc.count() == 1 and loc.is_visible():
             return loc
-    if role in ("button", "link", "combobox", "textbox") and name:
+    if role in ("button", "link", "combobox", "textbox", "option", "gridcell", "tab", "menuitem", "radio", "checkbox") and name:
         loc = page.get_by_role(role, name=name, exact=True)
         if loc.count() == 1 and loc.is_visible():
             return loc
     if name and item.get("editable"):
         loc = page.get_by_label(name, exact=True)
         if loc.count() == 1 and loc.is_visible():
+            return loc
+    if name and not item.get("editable"):
+        loc = page.get_by_text(name, exact=True).filter(visible=True)
+        if loc.count() == 1:
             return loc
     return None
 

@@ -241,5 +241,136 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(events[-1][1][0], "Complete")
 
 
+
+    def test_hermes_tools_and_skills(self):
+        import hermes_tools
+        import skills_loader
+
+        # 1. Skills discovery and on-demand load
+        skills = skills_loader.discover_skills()
+        names = [s["name"] for s in skills]
+        self.assertIn("local-search", names)
+        self.assertIn("web-research", names)
+        self.assertIn("python-analysis", names)
+        body = skills_loader.load_skill("local-search")
+        self.assertIn("search_places", body)
+        self.assertIn("Available on-demand skills", skills_loader.skill_catalog_prompt())
+
+        # 2. DDG HTML search parsing
+        sample_html = """
+        <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fonline.kfc.co.in%2F">KFC India</a>
+        <a class="result__snippet">Order KFC online near you.</a>
+        """
+        results = hermes_tools.parse_ddg_html(sample_html)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["title"], "KFC India")
+        self.assertEqual(results[0]["url"], "https://online.kfc.co.in/")
+        self.assertIn("Order KFC", results[0]["snippet"])
+
+        # 3. HTML to text stripping scripts/styles
+        txt = hermes_tools.html_to_text("<html><script>bad()</script><body><h1>Hello</h1><p>World</p></body></html>")
+        self.assertIn("Hello", txt)
+        self.assertIn("World", txt)
+        self.assertNotIn("bad()", txt)
+
+        # 4. Isolated python_exec
+        out = hermes_tools.python_exec("print(sum(range(1, 11)))")
+        self.assertEqual(out, "55")
+
+        # 5. Browser snapshot / type / click
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content("""
+                    <input id="q" type="search" placeholder="Search place">
+                    <button id="go" onclick="document.title='Clicked:' + document.getElementById('q').value">Go</button>
+                """)
+                snap = hermes_tools.browser_snapshot(page)
+                self.assertIn("Search place", snap)
+                hermes_tools.browser_type(page, 0, "KFC")
+                hermes_tools.browser_click(page, 1)
+                self.assertEqual(page.title(), "Clicked:KFC")
+            finally:
+                browser.close()
+
+        # 6. Multi-turn thread context
+        self.store.save("history", {"thread": "t1", "task": "Hi", "log": ["Model output · review\nHello back!"]})
+        self.store.save("history", {"thread": "other", "task": "Ignore", "log": ["Model output · review\nNope"]})
+        turns = hermes_tools.recent_thread_context(self.store, "t1")
+        self.assertEqual(turns, [("Hi", "Hello back!")])
+
+
+
+    def test_persona_memory_files(self):
+        import persona_memory
+        base = persona_memory.ensure_files(self.home)
+        for fname in ("MEMORY.md", "SOUL.md", "IDENTITY.md", "USER.md", "INTERESTS.md", "AGENTS.md", "TOOLS.md", "HEARTBEAT.md"):
+            self.assertTrue((base / fname).exists())
+        with self.assertRaises(ValueError):
+            persona_memory.read_memory_file(self.home, "../secret.txt")
+        with self.assertRaises(PermissionError):
+            persona_memory.append_fact(self.home, "hack soul", "SOUL.md")
+        persona_memory.append_fact(self.home, "Prefers concise replies", "MEMORY.md")
+        persona_memory.append_fact(self.home, "Mechanical keyboards", "INTERESTS.md")
+        ctx = persona_memory.build_prompt_context(self.home)
+        self.assertIn("Prefers concise replies", ctx)
+        self.assertIn("Mechanical keyboards", ctx)
+        self.assertIn("Soul", ctx)
+        self.assertIn("Identity", ctx)
+        out = persona_memory.forget_fact(self.home, "concise", "MEMORY.md")
+        self.assertIn("Removed 1", out)
+        self.assertNotIn("Prefers concise replies", persona_memory.read_memory_file(self.home, "MEMORY.md"))
+
+
+
+    def test_gemini_thought_signature_preserved(self):
+        import gemini_client
+        raw_parts = [{"functionCall": {"name": "get_location", "args": {}}, "thoughtSignature": "sig-abc-123"}]
+        captured = {}
+        def fake_req(method, path, body=None, api_key="", timeout=60):
+            captured["body"] = body
+            return {"candidates": [{"content": {"parts": raw_parts}}]}
+        with patch("gemini_client._request", side_effect=fake_req):
+            msg1 = gemini_client.chat_tools([{"role": "user", "content": "hi"}], api_key="k")
+            self.assertEqual(msg1["tool_calls"][0]["thoughtSignature"], "sig-abc-123")
+            self.assertEqual(msg1["_gemini_parts"], raw_parts)
+            gemini_client.chat_tools([
+                {"role": "user", "content": "hi"},
+                msg1,
+                {"role": "tool", "name": "get_location", "content": "Bengaluru"},
+            ], api_key="k")
+        sent_model = captured["body"]["contents"][1]
+        self.assertEqual(sent_model["parts"][0]["thoughtSignature"], "sig-abc-123")
+        self.assertEqual(captured["body"]["contents"][2]["parts"][0]["functionResponse"]["name"], "get_location")
+
+
+
+    def test_booking_tools_autocomplete_and_skill(self):
+        import hermes_tools, skills_loader
+        self.assertIn("browser_open", skills_loader.load_skill("booking"))
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            page = browser.new_page()
+            try:
+                page.set_content("""
+                    <input id="from" type="text" placeholder="From city">
+                    <div role="option" onclick="document.getElementById('from').value='BLR'">BLR - Bengaluru</div>
+                    <select id="cls"><option>Economy</option><option>Business</option></select>
+                """)
+                snap = hermes_tools.browser_snapshot(page)
+                self.assertIn("BLR - Bengaluru", snap)
+                hermes_tools.browser_click(page, 1)
+                self.assertEqual(page.locator("#from").input_value(), "BLR")
+                hermes_tools.browser_select(page, 2, "Business")
+                self.assertEqual(page.locator("#cls").input_value(), "Business")
+                hermes_tools.browser_wait(page, 100)
+                hermes_tools.browser_press(page, "Escape")
+                with self.assertRaises(ValueError):
+                    hermes_tools.browser_press(page, "Control+Shift+I")
+            finally:
+                browser.close()
+
+
 if __name__ == "__main__":
     unittest.main()

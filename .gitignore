@@ -6,3 +6,4 @@ __pycache__/
 .env*
 browser_profile/
 spaces/
+*-export.json
