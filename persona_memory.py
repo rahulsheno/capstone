@@ -43,6 +43,8 @@ MEMORY_FILES = {
         "- For research: use `web_search` and `fetch_url` before opening the visible browser.\n"
         "- For exact math, date calculations, or parsing: use `python_exec`.\n"
         "- For interactive websites: use `open` → `browser_snapshot` → `browser_click` / `browser_type`.\n"
+        "- Never switch to a different brand/site than requested; never use `python_exec` for HTTP requests.\n"
+        "- If a modal/location picker stalls, use `browser_screenshot` (Gemini Vision) or pause and ask the user.\n"
         "- Check available `SKILL.md` skills and call `load_skill` when relevant.\n",
     ),
     "TOOLS.md": (

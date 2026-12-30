@@ -107,31 +107,48 @@ def launch_managed(engine,options,gate):
     from playwright.sync_api import sync_playwright
     if engine.browser and engine.browser.is_connected():
         return
-    if getattr(engine, "persistent_context", None):
+    ctx = getattr(engine, "persistent_context", None)
+    if ctx is not None:
         try:
-            if engine.persistent_context.pages or True:
+            alive = bool(ctx.pages) and any(not p.is_closed() for p in ctx.pages)
+            if alive:
                 return
         except BrowserError:
-            engine.persistent_context = None
+            pass
+        engine.persistent_context = None
+        engine.browser = None
+        engine.page = None
     gate.check()
     engine.driver=engine.driver or sync_playwright().start()
     params=dict(headless=False,args=["--window-size=1100,820"])
-    if options.get("managed_browser")=="Google Chrome":
-        params["channel"]="chrome"
+    want_chrome = options.get("managed_browser") == "Google Chrome"
+    if want_chrome:
+        params["channel"] = "chrome"
     if options.get("persistent_profile") and hasattr(engine, "home"):
         profile = persistent_profile_dir(engine)
         profile.mkdir(parents=True, exist_ok=True)
-        try:
-            ctx = engine.driver.chromium.launch_persistent_context(
-                str(profile), accept_downloads=False, service_workers="block",
-                no_viewport=True, **params,
-            )
-            engine.persistent_context = ctx
-            engine.browser = ctx.browser
-            engine.guided_contexts = {}
-            return
-        except BrowserError:
-            raise AccessIssue("Could not open persistent browser profile. Turn off Persistent profile or close conflicting windows.") from None
+        for attempt_params in ([params, {k: v for k, v in params.items() if k != "channel"}] if want_chrome else [params]):
+            try:
+                ctx = engine.driver.chromium.launch_persistent_context(
+                    str(profile), accept_downloads=False, service_workers="allow",
+                    no_viewport=True, **attempt_params,
+                )
+                engine.persistent_context = ctx
+                engine.browser = ctx.browser
+                engine.guided_contexts = {}
+                def _on_close(_=None):
+                    if getattr(engine, "persistent_context", None) is ctx:
+                        engine.persistent_context = None
+                        engine.browser = None
+                        engine.page = None
+                try:
+                    ctx.on("close", _on_close)
+                except Exception:
+                    pass
+                return
+            except BrowserError:
+                continue
+        raise AccessIssue("Could not open persistent browser profile. Close any conflicting Lumen browser window or wipe the profile in Settings → Browser.")
     try:
         engine.browser=engine.driver.chromium.launch(**params)
     except BrowserError:

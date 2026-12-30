@@ -525,8 +525,8 @@ class Desk(DesktopOptions,Workspace,QWidget):
         self.welcome.setVisible(empty)
         self.log.setVisible(not empty)
         if empty:
-            if self.prefs.get("cloud") and self.prefs.get("cloud_provider", "Gemini API") == "Gemini API":
-                eng = f"Gemini API · {self.prefs.get('cloud_model', '')}"
+            if self.prefs.get("cloud") and self.prefs.get("cloud_provider", "Gemini API") in ("Gemini API", "NVIDIA NIM", "TokenRouter", "OpenRouter", "AMD Token Lab", "Freepi"):
+                eng = f"{self.prefs.get('cloud_provider', 'Gemini API')} · {self.prefs.get('cloud_model', '')}"
             elif self.prefs.get("local_ai"):
                 eng = f"Local Ollama · {self.prefs.get('local_model', '')}"
             else:

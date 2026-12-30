@@ -138,7 +138,7 @@ def web_search(query, limit=6, timeout=15):
                 pass
             finally:
                 wconn.close()
-            raise RuntimeError(f"Search service returned HTTP {resp.status}. For nearby places, use search_places.")
+            raise RuntimeError(f"Search service returned HTTP {resp.status} (bot check). Do NOT retry web_search or fetch search engines; solve from the open page or use search_places for local places.")
     finally:
         conn.close()
     items = parse_ddg_html(body, limit=limit)
@@ -238,6 +238,8 @@ def python_exec(code, timeout=10):
         raise ValueError("Python code cannot be empty.")
     if len(code) > 8000:
         raise ValueError("Python snippet is too large (max 8,000 characters).")
+    if re.search(r"\b(?:urllib|requests|httpx|http\.client|socket|aiohttp|playwright|selenium)\b", code):
+        raise PermissionError("Network/browser imports are blocked inside python_exec. Use browser tools or fetch_url instead.")
     with tempfile.TemporaryDirectory() as td:
         script = Path(td) / "snippet.py"
         script.write_text(code, encoding="utf-8")
@@ -270,26 +272,43 @@ def browser_open(engine, url, gate):
     checked_url(url)
     prefs.check_url(engine.options, url)
     launch_managed(engine, engine.options, gate)
+    from playwright.sync_api import Error as BrowserError
     if not engine.page or engine.page.is_closed():
-        if getattr(engine, "persistent_context", None):
-            engine.page = engine.persistent_context.new_page()
-        else:
-            engine.page = engine.browser.new_page(accept_downloads=False, service_workers="block", no_viewport=True)
+        try:
+            if getattr(engine, "persistent_context", None):
+                engine.page = engine.persistent_context.new_page()
+            else:
+                engine.page = engine.browser.new_page(accept_downloads=False, service_workers="block", no_viewport=True)
+        except BrowserError:
+            engine.persistent_context = None
+            engine.browser = None
+            engine.page = None
+            launch_managed(engine, engine.options, gate)
+            if getattr(engine, "persistent_context", None):
+                engine.page = engine.persistent_context.new_page()
+            else:
+                engine.page = engine.browser.new_page(accept_downloads=False, service_workers="block", no_viewport=True)
         engine.page.set_default_timeout(5000)
     page = engine.page
     page.unroute("**/*")
     def allow_https_only(route):
-        rurl = route.request.url
-        if not rurl.startswith(("https://", "data:", "blob:", "about:")):
-            return route.abort()
         try:
-            prefs.check_url(engine.options, rurl)
-        except PermissionError:
-            return route.abort()
-        route.continue_()
+            rurl = route.request.url
+            if not rurl.startswith(("https://", "data:", "blob:", "about:")):
+                return route.abort()
+            try:
+                prefs.check_url(engine.options, rurl)
+            except PermissionError:
+                return route.abort()
+            is_top_nav = route.request.is_navigation_request() and route.request.frame == page.main_frame
+            if not is_top_nav and engine.options.get("block_ads", False) and prefs.is_ad_url(rurl):
+                return route.abort()
+            route.continue_()
+        except Exception:
+            pass
     page.route("**/*", allow_https_only)
     resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
-    page.wait_for_timeout(1200)
+    page.wait_for_timeout(500)
     status = resp.status if resp else "unknown"
     return f"Opened (HTTP {status}): {page.title()}\nURL: {page.url}\nUse browser_snapshot to inspect interactive controls."
 
@@ -317,24 +336,52 @@ def browser_wait(page, ms=1000):
 def browser_select(page, idx, value):
     if not page or page.is_closed():
         raise ValueError("No browser page is open.")
-    from dom_agent import snapshot_page, _locate_control
-    controls = snapshot_page(page, limit=90)
-    item = next((c for c in controls if c["idx"] == int(idx)), None)
+    item, loc = _resolve_control(page, idx)
     if not item or item.get("tag") != "select":
         raise ValueError(f"Dropdown [{idx}] not found. Take a fresh browser_snapshot.")
-    loc = _locate_control(page, item)
     if not loc:
-        raise ValueError(f"Dropdown [{idx}] is no longer uniquely visible.")
+        raise ValueError(f"Dropdown [{idx}] is no longer visible.")
     loc.select_option(label=str(value))
     return f"Selected '{value}' in [{idx}]"
+
+
+_LAST_CONTROLS = {}
+
+
+def _resolve_control(page, idx):
+    from dom_agent import snapshot_page, _locate_control
+    cached = _LAST_CONTROLS.get(page.url) or []
+    item = next((c for c in cached if c["idx"] == int(idx)), None)
+    if not item:
+        fresh = snapshot_page(page, limit=100)
+        _LAST_CONTROLS[page.url] = fresh
+        item = next((c for c in fresh if c["idx"] == int(idx)), None)
+    if not item:
+        return None, None
+    return item, _locate_control(page, item)
+
+
+def browser_screenshot_b64(page):
+    """Capture the visible viewport as a base64 PNG for Gemini Vision inspection."""
+    import base64
+    if not page or page.is_closed():
+        raise ValueError("No browser page is open.")
+    dims = page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
+    raw = page.screenshot(type="png", full_page=False, timeout=8000)
+    return base64.b64encode(raw).decode("ascii"), page.url, f"{page.title()} [viewport {dims['w']}x{dims['h']} px]" 
 
 
 def browser_snapshot(page):
     if not page or page.is_closed():
         return "No browser page is open. Use `browser_open` first."
     from dom_agent import snapshot_page, format_snapshot
-    controls = snapshot_page(page, limit=90)
-    digest = page.locator("body").inner_text(timeout=4000).strip()[:2500]
+    controls = snapshot_page(page, limit=100)
+    _LAST_CONTROLS[page.url] = controls
+    main_loc = page.locator("main, article, [role='main']").first
+    if main_loc.count() > 0:
+        digest = main_loc.inner_text(timeout=4000).strip()[:6000]
+    else:
+        digest = page.locator("body").inner_text(timeout=4000).strip()[:6000]
     return (
         f"URL: {page.url}\n"
         f"Title: {page.title()}\n\n"
@@ -343,44 +390,219 @@ def browser_snapshot(page):
     )
 
 
-def browser_click(page, idx):
+def _covering_element_info(loc):
+    """Detect if a modal, banner, or sticky header covers a control's center (Nod interceptedClick pattern)."""
+    try:
+        return loc.evaluate(r"""el => {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) return null;
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const top = document.elementFromPoint(cx, cy);
+            if (!top || top === el || el.contains(top) || top.contains(el)) return null;
+            const tag = top.tagName.toLowerCase();
+            const id = top.id ? '#' + top.id : '';
+            const cls = (top.className && typeof top.className === 'string')
+                ? '.' + top.className.trim().split(/\s+/).slice(0, 2).join('.')
+                : '';
+            const txt = (top.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 50);
+            return `<${tag}${id}${cls}>` + (txt ? ` ("${txt}")` : '');
+        }""")
+    except Exception:
+        return None
+
+
+def browser_click_xy(page, x, y):
+    """Click exact viewport coordinates (for custom map pins, overlays, or canvas buttons)."""
+    if not page or page.is_closed():
+        raise ValueError("No browser page is open.")
+    dims = page.evaluate("() => ({width: window.innerWidth, height: window.innerHeight})")
+    x = max(0, min(int(dims["width"]), int(x)))
+    y = max(0, min(int(dims["height"]), int(y)))
+    page.mouse.click(x, y)
+    page.wait_for_timeout(500)
+    return f"Clicked viewport ({x}, {y}) → {page.url}"
+
+
+def _norm_label(text):
+    """Normalize whitespace, NFKC math italics/superscripts, and KaTeX asterisk/minus symbols for reliable comparison."""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(text or "")).lower()
+    s = s.replace("\u2217", "*").replace("\u2212", "-").replace("\u200b", "")
+    # Strip optional snapshot prefixes like "li:" or "button:" if an LLM copies them.
+    s = re.sub(r"^(?:click|edit)?\s*(?:li|button|link|a|input|span|div):\s*", "", s.strip())
+    return " ".join(s.split())
+
+
+def _labels_match(want_raw, got_raw):
+    w = _norm_label(want_raw)
+    g = _norm_label(got_raw)
+    if not w or not g:
+        return False
+    if w in g or g in w:
+        return True
+    # Ignore spaces inside mathematical expressions (e.g. KaTeX renders "0 ∗ +(1)" vs "0*+(1)").
+    wc = re.sub(r"\s+", "", w)
+    gc = re.sub(r"\s+", "", g)
+    if wc in gc or gc in wc:
+        return True
+    # Also handle same card tag + core stripped of card tag (in case spaces/punctuation differ around KaTeX math).
+    m_w = re.search(r"\[[^\]]+\]", w)
+    w_core = re.sub(r"\s+", "", w.replace(m_w.group(0), "")) if m_w else ""
+    if m_w and m_w.group(0) in g:
+        g_core = re.sub(r"\s+", "", g.replace(m_w.group(0), ""))
+        if w_core and (w_core in g_core or g_core in w_core):
+            return True
+    elif m_w and len(str(got_raw or "")) >= 100:
+        # Handle snapshots truncated mid-expression before [Qx] was appended.
+        g_core = re.sub(r"\s+", "", g)
+        if len(w_core) >= 8 and (w_core in g_core or (len(g_core) >= 12 and g_core[:16] in w_core)):
+            return True
+    return False
+
+
+def _match_control_by_label(controls, label):
+    """Find the best matching control in controls using math/whitespace-normalized label matching."""
+    want = _norm_label(label)
+    if not want:
+        return None
+    for c in controls:
+        name = _norm_label(c.get("name") or c.get("placeholder") or c.get("label") or "")
+        if name == want:
+            return c
+    m_tag = re.search(r"\[[^\]]+\]", want)
+    tag_hint = m_tag.group(0) if m_tag else ""
+    candidates = []
+    for c in controls:
+        raw_name = c.get("name") or c.get("placeholder") or c.get("label") or ""
+        name = _norm_label(raw_name)
+        if tag_hint and tag_hint not in name:
+            continue
+        if _labels_match(want, raw_name):
+            candidates.append((0 if want in name else 1, len(name), c))
+    if candidates:
+        candidates.sort(key=lambda x: (x[0], x[1]))
+        return candidates[0][2]
+    return None
+
+
+def browser_click(page, idx, label=None):
     if not page or page.is_closed():
         raise ValueError("No browser page is open.")
     from dom_agent import snapshot_page, _locate_control
-    controls = snapshot_page(page, limit=90)
-    item = next((c for c in controls if c["idx"] == int(idx)), None)
+    item, loc = _resolve_control(page, idx)
+    if label:
+        got_name = (item or {}).get("name") or ""
+        if not item or not loc or not _labels_match(label, got_name):
+            fresh = snapshot_page(page, limit=100)
+            _LAST_CONTROLS[page.url] = fresh
+            matched = _match_control_by_label(fresh, label)
+            if matched:
+                item, loc = matched, _locate_control(page, matched)
+                idx = matched["idx"]
+            elif item and loc:
+                raise ValueError(
+                    f"Control [{idx}] is '{(item.get('name') or '')[:80]}', which does not match label '{str(label)[:80]}'. "
+                    "Take a fresh browser_snapshot and retry with the updated index and exact label."
+                )
     if not item:
         raise ValueError(f"Control [{idx}] not found. Take a fresh browser_snapshot.")
-    loc = _locate_control(page, item)
     if not loc:
-        raise ValueError(f"Control [{idx}] is no longer uniquely visible.")
-    loc.click(timeout=5000)
-    page.wait_for_timeout(500)
-    return f"Clicked [{idx}] {item.get('name') or item.get('tag')} → now at {page.url}"
+        raise ValueError(f"Control [{idx}] is no longer visible.")
+    prev_url = page.url
+    fallback_href = ""
+    try:
+        if item.get("tag") == "a":
+            href = loc.get_attribute("href", timeout=1000) or ""
+            if href and not href.startswith(("javascript:", "mailto:", "tel:", "#")):
+                from urllib.parse import urljoin, urlsplit
+                resolved = urljoin(prev_url, href)
+                if resolved.startswith("https://") and urlsplit(resolved).netloc == urlsplit(prev_url).netloc:
+                    fallback_href = resolved
+    except Exception:
+        fallback_href = ""
+    blocker = None
+    try:
+        loc.click(timeout=4000)
+    except Exception:
+        blocker = _covering_element_info(loc)
+        if blocker:
+            # Generic recovery: fixed headers/bottom ad drawers rarely cover the vertical center.
+            try:
+                loc.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+                page.wait_for_timeout(150)
+                loc.click(timeout=3500)
+                blocker = None
+            except Exception:
+                blocker = _covering_element_info(loc) or blocker
+                raise RuntimeError(
+                    f"Control [{idx}] is covered by {blocker} at its click point. "
+                    "Dismiss or interact with that covering element (or press Escape / scroll), then retry."
+                )
+        else:
+            raise
+    page.wait_for_timeout(250)
+    if page.url != prev_url:
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=3000)
+        except Exception:
+            pass
+    extra = ""
+    if page.url.startswith("chrome-error://") and fallback_href:
+        try:
+            page.goto(fallback_href, wait_until="domcontentloaded", timeout=20000)
+            page.wait_for_timeout(600)
+            extra = " (recovered via link href)"
+        except Exception as exc:
+            extra = f" (link recovery failed: {str(exc)[:100]}; try browser_open('{fallback_href}'))"
+    elif "#google_vignette" in page.url and fallback_href:
+        extra = f" (interstitial ad intercepted link — call browser_open('{fallback_href}') to open the destination page directly)"
+    note = f" (note: {blocker} overlapped it)" if blocker else ""
+    return f"Clicked [{idx}] {item.get('name') or item.get('tag')}{note}{extra} → now at {page.url}"
 
 
 def browser_type(page, idx, text):
     if not page or page.is_closed():
         raise ValueError("No browser page is open.")
-    from dom_agent import snapshot_page, _locate_control
-    controls = snapshot_page(page, limit=90)
-    item = next((c for c in controls if c["idx"] == int(idx)), None)
+    item, loc = _resolve_control(page, idx)
     if not item or not item.get("editable"):
         raise ValueError(f"Editable control [{idx}] not found. Take a fresh browser_snapshot.")
-    loc = _locate_control(page, item)
     if not loc:
-        raise ValueError(f"Control [{idx}] is no longer uniquely visible.")
-    loc.fill(str(text), timeout=5000)
-    return f"Filled [{idx}] {item.get('name') or item.get('placeholder')}"
+        raise ValueError(f"Control [{idx}] is no longer visible.")
+    value = str(text)
+    role = (item.get("role") or "").lower()
+    if len(value) <= 80 and role in ("combobox", "searchbox", "textbox", "input"):
+        # Real keystrokes trigger React/Google Places autocomplete dropdowns (where fill() stays silent).
+        loc.click(timeout=5000)
+        loc.fill("", timeout=5000)
+        page.keyboard.type(value, delay=35)
+        page.wait_for_timeout(1200)
+    else:
+        loc.fill(value, timeout=5000)
+        page.wait_for_timeout(450)
+    return f"Filled [{idx}] {item.get('name') or item.get('placeholder')} → {page.url}"
 
 
 def browser_scroll(page, direction="down"):
     if not page or page.is_closed():
         raise ValueError("No browser page is open.")
+    before = page.evaluate("window.scrollY")
     delta = -700 if str(direction).lower() == "up" else 700
     page.evaluate(f"window.scrollBy(0, {delta})")
-    page.wait_for_timeout(250)
-    return f"Scrolled {direction} on {page.url}"
+    page.wait_for_timeout(300)
+    after = page.evaluate("window.scrollY")
+    moved = "moved" if after != before else "at page edge"
+    return f"Scrolled {direction} ({before:.0f} -> {after:.0f}px, {moved}) on {page.url}"
+
+
+def browser_find_and_focus(page, query):
+    """Scroll directly to matching text on the page (case-insensitive) and return centered controls."""
+    if not page or page.is_closed():
+        raise ValueError("No browser page is open.")
+    hit = page.get_by_text(str(query), exact=False).first
+    hit.scroll_into_view_if_needed(timeout=4000)
+    page.wait_for_timeout(350)
+    return f"Scrolled '{query}' into view on {page.url}"
 
 
 def recent_thread_context(store, thread_id, limit=6):

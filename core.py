@@ -87,7 +87,7 @@ def parse(task):
         op, arg = op.lower(), arg.strip()
         if op == "open" and arg.lower() in FOLDERS + ("calculator",):
             op, arg = ("folder", arg.lower()) if arg.lower() in FOLDERS else ("calculator", "")
-        if op == "open" and " " in arg and "://" not in arg:
+        if op == "open" and " " in arg and ("://" not in arg or arg.lower().startswith(("https://", "http://"))):
             return None
         if op not in ACTIONS:
             return None

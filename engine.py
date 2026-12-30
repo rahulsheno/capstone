@@ -93,6 +93,9 @@ class Engine:
         self.guided_contexts={}
         self.options = prefs.load(self.store)
 
+    def _cloud_client(self):
+        return prefs.cloud_client_for(self.options.get("cloud_provider", "Gemini API"))
+
     def answer(self,gate,prompt):
         import persona_memory
         persona = persona_memory.build_prompt_context(self.home, files=("IDENTITY.md", "SOUL.md", "USER.md"), max_chars=1800)
@@ -100,28 +103,31 @@ class Engine:
         language=self.options["language"]
         if language!="Automatic":
             prompt=f"Respond in {language}.\n"+prompt
-        use_gemini = (
+        use_cloud = (
             self.options.get("cloud", False)
-            and self.options.get("cloud_provider", "Gemini API") == "Gemini API"
+            and self.options.get("cloud_provider", "Gemini API") in prefs.CLOUD_PROVIDERS
         )
-        if use_gemini:
-            import gemini_client
-            cloud_model = self.options.get("cloud_model", CLOUD) or CLOUD
+        if use_cloud:
+            _, client = self._cloud_client()
+            default_m = getattr(client, "DEFAULT_MODEL", CLOUD)
+            cloud_model = self.options.get("cloud_model", default_m) or default_m
             # Resolve key on the worker thread so the spawned thread never touches sqlite3.
-            gemini_key = gemini_client.get_api_key(self.store)
+            api_key = client.get_api_key(self.store)
             if self.options.get("streaming", True) and self.emit:
                 def run_gstream():
                     self.emit("stream_start", None)
                     try:
-                        return gemini_client.generate_stream(
-                            prompt, model=cloud_model, api_key=gemini_key,
+                        t_kw = {"thinking_level": self.options.get("thinking_level")} if self.options.get("thinking_level", "Default") != "Default" else {}
+                        return client.generate_stream(
+                            prompt, model=cloud_model, api_key=api_key,
                             on_chunk=lambda c: self.emit("stream_chunk", c),
-                            stop_event=gate.stop,
+                            stop_event=gate.stop, **t_kw,
                         )
                     finally:
                         self.emit("stream_end", None)
                 return gate.model(run_gstream)
-            return gate.model(gemini_client.generate, prompt, cloud_model, gemini_key)
+            tl = self.options.get("thinking_level", "Default")
+            return gate.model(lambda: client.generate(prompt, cloud_model, api_key, thinking_level=tl) if tl != "Default" else client.generate(prompt, cloud_model, api_key))
         model=self.options.get("local_model",LOCAL) or LOCAL
         if self.options.get("streaming",True) and self.emit:
             def run_stream():
@@ -160,11 +166,22 @@ class Engine:
         launch_managed(self,self.options,gate)
         if not self.page or self.page.is_closed() or (self.page.context.browser and not self.page.context.browser.is_connected()):
             gate.check()
-            if self.persistent_context:
-                self.page = self.persistent_context.new_page()
-            else:
-                self.page = self.browser.new_page(accept_downloads=False, service_workers="block",
-                                                  no_viewport=True)
+            try:
+                if self.persistent_context:
+                    self.page = self.persistent_context.new_page()
+                else:
+                    self.page = self.browser.new_page(accept_downloads=False, service_workers="block",
+                                                      no_viewport=True)
+            except BrowserError:
+                self.persistent_context = None
+                self.browser = None
+                self.page = None
+                launch_managed(self, self.options, gate)
+                if self.persistent_context:
+                    self.page = self.persistent_context.new_page()
+                else:
+                    self.page = self.browser.new_page(accept_downloads=False, service_workers="block",
+                                                      no_viewport=True)
             self.page.set_default_timeout(3500)
             self.page.on("popup", lambda page: page.close())
         page = self.page
@@ -178,7 +195,10 @@ class Engine:
                 prefs.check_url(self.options,req.url)
             except PermissionError:
                 return r.abort()
-            if req.is_navigation_request() and req.frame == page.main_frame:
+            is_top_nav = req.is_navigation_request() and req.frame == page.main_frame
+            if not is_top_nav and self.options.get("block_ads", False) and prefs.is_ad_url(req.url):
+                return r.abort()
+            if is_top_nav:
                 try:
                     allowed=navigating and req.method=="GET" and same_endpoint(url,req.url)
                 except ValueError:
@@ -403,21 +423,22 @@ class Engine:
                 plan = None
             if not plan:
                 use_local = bool(self.options.get("local_ai"))
-                use_gemini = bool(
+                use_cloud = bool(
                     self.options.get("cloud")
-                    and self.options.get("cloud_provider", "Gemini API") == "Gemini API"
+                    and self.options.get("cloud_provider", "Gemini API") in prefs.CLOUD_PROVIDERS
                 )
-                if not use_local and not use_gemini:
-                    raise PermissionError("AI models are disabled. Turn on Local model or Gemini API in Settings, or enter explicit commands.")
+                if not use_local and not use_cloud:
+                    raise PermissionError("AI models are disabled. Turn on Local model or Cloud AI in Settings, or enter explicit commands.")
+                provider_name, cloud_mod = self._cloud_client() if use_cloud else ("Ollama", None)
+                default_cloud_m = getattr(cloud_mod, "DEFAULT_MODEL", CLOUD) if cloud_mod else CLOUD
                 active_model = (
-                    (self.options.get("cloud_model", CLOUD) or CLOUD)
-                    if use_gemini
+                    (self.options.get("cloud_model", default_cloud_m) or default_cloud_m)
+                    if use_cloud
                     else (self.options.get("local_model", LOCAL) or LOCAL)
                 )
                 if self.options.get("agent_mode", False):
                     from agent import run_agent
-                    provider = "Gemini API" if use_gemini else "Ollama"
-                    record(f"Running Adaptive Agent · {provider} ({active_model})")
+                    record(f"Running Adaptive Agent · {provider_name} ({active_model})")
                     answer, executed = run_agent(self, task, gate, record, thread_id=thread_id)
                     plan = [step for step in executed if step[0] in ACTIONS] or None
                     record("Model output · review for accuracy\n" + answer)
@@ -428,13 +449,11 @@ class Engine:
                     record("Planning locally with " + local_model)
                     plan = gate.model(propose, task, local_model)
                 else:
-                    import gemini_client
-                    cloud_model = self.options.get("cloud_model", CLOUD) or CLOUD
-                    gemini_key = gemini_client.get_api_key(self.store)
-                    record("Planning with Gemini API (" + cloud_model + ")")
+                    api_key = cloud_mod.get_api_key(self.store)
+                    record(f"Planning with {provider_name} ({active_model})")
                     plan = gate.model(
-                        propose, task, cloud_model,
-                        lambda m, p, s=True: gemini_client.generate(p, model=m, api_key=gemini_key, structured=s),
+                        propose, task, active_model,
+                        lambda m, p, s=True: cloud_mod.generate(p, model=m, api_key=api_key, structured=s),
                     )
             for op,_ in plan:
                 prefs.enforce(self.options,op)
@@ -442,12 +461,12 @@ class Engine:
             if cloud and len(plan)>1 and any(op in ("read","link","summarize","find") or arg=="$result" for op,arg in plan):
                 record("Keeping dependent steps in their original order on this PC.")
             elif cloud and len(plan) > 1:
+                provider_name, cloud_mod = self._cloud_client()
                 cloud_model = self.options.get("cloud_model", CLOUD) or CLOUD
                 prompt = abstract_prompt(plan)
-                gate.approve("Send this prompt to Gemini API (" + cloud_model + ")?\n\n" + prompt)
-                import gemini_client
-                gemini_key = gemini_client.get_api_key(self.store)
-                plan = reorder(plan, gate.model(gemini_client.generate, prompt, cloud_model, gemini_key, None, True))
+                gate.approve(f"Send this prompt to {provider_name} ({cloud_model})?\n\n" + prompt)
+                api_key = cloud_mod.get_api_key(self.store)
+                plan = reorder(plan, gate.model(cloud_mod.generate, prompt, cloud_model, api_key, None, True))
             record("\n".join(f"{i}. {op}  {arg}" for i, (op, arg) in enumerate(plan, 1)))
             last = ""
             for i, (op, arg) in enumerate(plan, 1):

@@ -5,10 +5,10 @@ from urllib.parse import urlsplit
 from core import ACTIONS
 
 DEFAULTS = dict(pin_chat=True, mode="Dark", accent="#1892ff", language="Automatic", awake="Off",
-                managed_browser="Chromium", reuse_guided=False, regular_first=False, persistent_profile=False,
+                managed_browser="Google Chrome", reuse_guided=False, regular_first=False, persistent_profile=True, block_ads=True,
                 floating=False, notifications=False, quick="Off", cloud=False,
                 local_model="qwen3.5:2b", cloud_provider="Gemini API", cloud_model="gemini-3.5-flash-lite", embed_model="nomic-embed-text",
-                streaming=True, agent_mode=False, mcp_enabled=True,
+                streaming=True, thinking_level="Default", agent_mode=False, mcp_enabled=True,
                 browser=True, gmail=True, bookings=True, computer=True, files=True, local_ai=True, history=True,
                 muted=[], blocked_apps=[], blocked_folders=[], blocked_sites=[],
                 mic="System default", cues=True, voice_send=False, dictation=False,
@@ -18,6 +18,30 @@ WEB = {"open","search","read","summarize","link","find"}
 APPS = {"folder":"explorer.exe","note":"notepad.exe","calculator":"calc.exe"}
 DESKTOP = set(APPS) | {"focus","minimize","ui_inspect","ui_click","ui_type"}
 DATA = ("history","goal","routine","space","space_app","schedule","memory","feedback")
+
+
+CLOUD_PROVIDERS = ("Gemini API", "NVIDIA NIM", "TokenRouter", "OpenRouter", "AMD Token Lab", "Freepi")
+
+
+def cloud_client_for(provider):
+    """Return (canonical_provider_name, client_module) for a configured cloud provider."""
+    if provider == "NVIDIA NIM":
+        import nvidia_client
+        return "NVIDIA NIM", nvidia_client
+    if provider == "TokenRouter":
+        import tokenrouter_client
+        return "TokenRouter", tokenrouter_client
+    if provider == "OpenRouter":
+        import openrouter_client
+        return "OpenRouter", openrouter_client
+    if provider == "AMD Token Lab":
+        import amd_client
+        return "AMD Token Lab", amd_client
+    if provider == "Freepi":
+        import freepi_client
+        return "Freepi", freepi_client
+    import gemini_client
+    return "Gemini API", gemini_client
 
 
 def load(store):
@@ -39,6 +63,28 @@ def allowed_path(prefs,path):
                                        for root in prefs["blocked_folders"])
 
 
+AD_HOSTS = frozenset({
+    "googlesyndication.com", "doubleclick.net", "googleadservices.com",
+    "adservice.google.com", "googletagservices.com", "fundingchoicesmessages.google.com",
+    "adnxs.com", "amazon-adsystem.com", "taboola.com", "outbrain.com",
+    "criteo.com", "criteo.net", "pubmatic.com", "rubiconproject.com",
+    "openx.net", "casalemedia.com", "media.net", "adsafeprotected.com",
+    "moatads.com", "popads.net", "propellerads.com", "adsterra.com",
+    "quantserve.com", "scorecardresearch.com", "mgid.com", "revcontent.com",
+    "adpub.com", "adtrafficquality.google",
+})
+UBLOCK_LITE_STORE_URL = "https://chromewebstore.google.com/detail/ublock-origin-lite/ddkjiahejlhfcafbddmgiahcphecmpfh"
+
+
+def is_ad_url(url):
+    """Return True when url belongs to a known ad/interstitial host."""
+    try:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    return bool(host) and any(host == d or host.endswith("." + d) for d in AD_HOSTS)
+
+
 def check_url(prefs,url):
     site=(urlsplit(url).hostname or "").lower().rstrip(".")
     if not prefs["browser"] or any(site==s or site.endswith("."+s) for s in prefs["blocked_sites"]):
@@ -55,7 +101,7 @@ def enforce(prefs,op):
         (op in WEB and not prefs["browser"]) or
         (op in DESKTOP and not prefs["computer"]) or
         (op in ("folder","note") and not prefs["files"]) or
-        (op in ("summarize","ask","personal") and not prefs["local_ai"] and not (prefs.get("cloud") and prefs.get("cloud_provider", "Gemini API") == "Gemini API")) or
+        (op in ("summarize","ask","personal") and not prefs["local_ai"] and not (prefs.get("cloud") and prefs.get("cloud_provider", "Gemini API") in CLOUD_PROVIDERS)) or
         (op == "mcp_call" and not prefs.get("mcp_enabled", True))):
         raise PermissionError(f"{op} is disabled in Settings.")
     if op in APPS:

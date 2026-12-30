@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from workspace import box,clear,scroll
 from visuals import label,button,icon
 from core import ACTIONS,LOCAL,CLOUD,list_models
-from preferences import persist,DEFAULTS,DATA,export_data,import_memory
+from preferences import persist,DEFAULTS,CLOUD_PROVIDERS,cloud_client_for,DATA,export_data,import_memory
 
 TABS={"General":"settings","Browser":"globe","Connectors":"plug","Computer use":"desktop",
       "Memory files":"memory","File system access":"doc","Dictation":"mic","Wallet":"wallet","Secure store":"shield",
@@ -174,6 +174,13 @@ class Settings(QDialog):
     def set(self,key,value):
         old=self.p[key]
         self.p[key]=value
+        if key == "cloud_provider":
+            _, client = cloud_client_for(value)
+            cur_m = str(self.p.get("cloud_model", ""))
+            if value == "Gemini API" and "/" in cur_m:
+                self.p["cloud_model"] = CLOUD
+            elif value != "Gemini API" and ("/" not in cur_m or cur_m.startswith("gemini-") or old != value):
+                self.p["cloud_model"] = client.DEFAULT_MODEL
         try:
             persist(self.store,self.p)
         except Exception:
@@ -182,9 +189,9 @@ class Settings(QDialog):
         self.desk.apply_prefs()
         if key in ("files","blocked_folders"):
             self.desk.render_files()
-        if key in ("browser","blocked_sites","blocked_apps","managed_browser","reuse_guided","persistent_profile","gmail","bookings"):
+        if key in ("browser","blocked_sites","blocked_apps","managed_browser","reuse_guided","persistent_profile","block_ads","gmail","bookings"):
             self.desk.jobs.put("clear")
-        if key in ("mode","accent","quick","browser","local_ai","cloud","agent_mode"):
+        if key in ("mode","accent","quick","browser","local_ai","cloud","cloud_provider","agent_mode"):
             self.reload()
 
     def toggle(self,name,key,detail=""):
@@ -208,15 +215,18 @@ class Settings(QDialog):
             self.set("local_model",choice)
             self.reload()
 
-    def pick_gemini_model(self):
-        import gemini_client
-        models=gemini_client.list_models(store=self.store)
+    def _cloud_client(self):
+        return cloud_client_for(self.p.get("cloud_provider", "Gemini API"))
+
+    def pick_cloud_model(self):
+        provider, client = self._cloud_client()
+        models = client.list_models(store=self.store)
         if not models:
-            QMessageBox.information(self,"Gemini API","No Gemini models returned. Check your API key in Connectors.")
+            QMessageBox.information(self, provider, f"No {provider} models returned. Check your API key in Connectors.")
             return
-        choice,ok=QInputDialog.getItem(self,"Select Gemini model","Available models:",models,0,False)
+        choice, ok = QInputDialog.getItem(self, f"Select {provider} model", "Available models:", models, 0, False)
         if ok and choice:
-            self.set("cloud_model",choice)
+            self.set("cloud_model", choice)
             self.reload()
 
     def choice(self,name,key,options,detail=""):
@@ -228,33 +238,35 @@ class Settings(QDialog):
         self.row(name,detail,choice)
 
     def _ai_summary(self):
-        import gemini_client
         use_local = bool(self.p.get("local_ai"))
-        use_gemini = bool(self.p.get("cloud"))
+        use_cloud = bool(self.p.get("cloud"))
         agent_on = bool(self.p.get("agent_mode"))
-        if not use_local and not use_gemini:
+        if not use_local and not use_cloud:
             return "Off · Explicit commands only"
+        provider, client = self._cloud_client()
         engine = (
-            f"Gemini API ({self.p.get('cloud_model', CLOUD)})"
-            if use_gemini
+            f"{provider} ({self.p.get('cloud_model', getattr(client, 'DEFAULT_MODEL', CLOUD))})"
+            if use_cloud
             else f"Local Ollama ({self.p.get('local_model', LOCAL)})"
         )
         mode = "Adaptive Agent (tool-calling loop)" if agent_on else "Planner (one-shot steps)"
         extra = ""
-        if use_gemini and not gemini_client.get_api_key(self.store):
+        if use_cloud and not client.get_api_key(self.store):
             extra = " · API key missing"
         return f"Active: {engine} · {mode}{extra}"
 
     def general(self):
-        import gemini_client
+        provider, client = self._cloud_client()
         self.heading("AI Engine")
         self.row("Current mode", self._ai_summary())
-        self.toggle("Use local model (Ollama)","local_ai","Turn off to rely only on Gemini API or explicit commands.")
-        self.toggle("Use Gemini API (cloud)","cloud",f"Key: {gemini_client.key_status(self.store)}. Used for cloud ordering, answers and agent mode.")
+        self.toggle("Use local model (Ollama)","local_ai","Turn off to rely only on Cloud AI or explicit commands.")
+        self.toggle("Use Cloud AI","cloud",f"Provider: {provider} · Key: {client.key_status(self.store)}.")
+        if self.p.get("cloud"):
+            self.choice("Cloud provider","cloud_provider",list(CLOUD_PROVIDERS),"Choose your cloud AI provider for tasks and Adaptive Agent.")
         agent_hint = (
             "Multi-step tool-calling loop with error recovery. Every action still asks approval."
             if (self.p.get("local_ai") or self.p.get("cloud"))
-            else "Turn on Local model or Gemini API above to use Adaptive Agent."
+            else "Turn on Local model or Cloud AI above to use Adaptive Agent."
         )
         self.toggle("Adaptive Agent","agent_mode",agent_hint)
         self.toggle("Stream AI responses","streaming","Show replies live as tokens arrive.")
@@ -265,9 +277,10 @@ class Settings(QDialog):
             self.action("Detect Ollama models","Refresh",self.pick_installed_model,"Pick from models installed in local Ollama.")
             self.text_pref("Embedding model","embed_model","Ollama embedding model for RAG memory (falls back to keyword match).")
         if self.p.get("cloud"):
-            self.text_pref("Gemini model","cloud_model","Gemini API model for cloud requests and Adaptive Agent.")
-            self.action("Detect Gemini models","Refresh",self.pick_gemini_model,"Pick from models available with your API key.")
-            self.action("Gemini API key","Manage",lambda:self.show_page("Connectors"),gemini_client.key_status(self.store))
+            self.text_pref(f"{provider} model","cloud_model",f"{provider} model ID for cloud requests and Adaptive Agent.")
+            self.action(f"Detect {provider} models","Refresh",self.pick_cloud_model,f"Pick from {provider} models available with your API key.")
+            self.choice("Thinking level","thinking_level",["Default","Off","Low","Medium","High"],"Lower levels speed up responses; Higher helps complex proofs where supported.")
+            self.action(f"{provider} key","Manage",lambda:self.show_page("Connectors"),client.key_status(self.store))
         self.heading("Usage")
         total=self.store.db.execute("SELECT COUNT(*) FROM items WHERE kind='history'").fetchone()[0]
         size=(self.desk.directory/"vault.db").stat().st_size
@@ -342,7 +355,9 @@ class Settings(QDialog):
         self.choice("Managed browser","managed_browser",["Chromium","Google Chrome"],"Uses a separate temporary profile. Chrome must be installed. Switching closes managed tabs.")
         self.toggle("Prefer my default browser","regular_first","Open approved links in your usual browser for manual use. Lumen cannot inspect these tabs or continue dependent steps.")
         self.toggle("Reuse guided sign-ins until exit","reuse_guided","Keep a temporary session per workflow, starting site and chat. Changing this closes managed tabs.")
-        self.toggle("Persistent browser profile","persistent_profile","Keep sign-ins across restarts in %LOCALAPPDATA%\\LumenDesk\\browser_profile. Off by default for privacy.")
+        self.toggle("Persistent browser profile","persistent_profile","Keep sign-ins across restarts in %LOCALAPPDATA%\\LumenDesk\\browser_profile.")
+        self.toggle("Block common ad & tracker domains","block_ads","Abort requests to known ad/interstitial hosts (AdSense, DoubleClick, Taboola, etc.) in Lumen’s managed browser. Turn off if a site asks to disable ad blocking.")
+        self.action("uBlock Origin Lite extension","Open store",self.open_ublock_store,"Opens the official Chrome Web Store page inside Lumen’s persistent Chrome profile so you can click Add to Chrome.")
         self.action("Clear persistent profile","Wipe",self.wipe_profile,"Deletes saved cookies/logins in the persistent profile folder.",True)
         self.row("Visit websites","Ask every time" if self.p["browser"] else "Blocked")
         self.heading("Guided browser tasks")
@@ -356,6 +371,19 @@ class Settings(QDialog):
     def clear_browser(self):
         if confirm(self,"Close browser","Close the Lumen browser, including unsaved pages?"):
             self.desk.jobs.put("clear")
+
+    def open_ublock_store(self):
+        import subprocess, shutil
+        import preferences as prefs
+        chrome = shutil.which("chrome") or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        if not Path(chrome).exists():
+            QMessageBox.warning(self,"Browser","Google Chrome was not found on this PC.")
+            return
+        self.desk.jobs.put("clear")
+        profile = self.desk.directory / "browser_profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen([str(chrome), f"--user-data-dir={profile}", prefs.UBLOCK_LITE_STORE_URL])
+        QMessageBox.information(self,"uBlock Origin Lite","Opened the Chrome Web Store in Lumen’s persistent Chrome profile. Click ‘Add to Chrome’ → ‘Add extension’, then close that Chrome window before running a Lumen task.")
 
     def wipe_profile(self):
         from browser_access import clear_persistent_profile
@@ -391,6 +419,28 @@ class Settings(QDialog):
         self.action("Test Gemini API","Check",test_gemini,self.p.get("cloud_model",CLOUD))
         if gemini_client.get_api_key(self.store):
             self.action("Remove Gemini API key","Delete",remove_gemini,"",True)
+        import nvidia_client, tokenrouter_client, openrouter_client, amd_client, freepi_client
+        for label, mod in (("NVIDIA NIM", nvidia_client), ("TokenRouter", tokenrouter_client), ("OpenRouter", openrouter_client), ("AMD Token Lab", amd_client), ("Freepi", freepi_client)):
+            self.heading(label)
+            self.row(f"{label} key status", mod.key_status(self.store))
+            def _set_k(_=False, m=mod, n=label):
+                key, ok = QInputDialog.getText(self, f"{n} API key", f"Paste {n} API key (stored encrypted in local vault):", QLineEdit.Password)
+                if ok and key.strip():
+                    m.save_api_key(self.store, key)
+                    self.reload()
+            def _test_k(_=False, m=mod, n=label):
+                models = m.list_models(store=self.store)
+                target = self.p.get("cloud_model", m.DEFAULT_MODEL)
+                found = target in models
+                QMessageBox.information(self, n, f"Connected! {len(models)} models available.\nSelected ({target}): {'available' if found else 'pick from General'}")
+            def _del_k(_=False, m=mod, n=label):
+                if confirm(self, f"Remove {n} API key", f"Delete the saved {n} API key from local vault?"):
+                    m.clear_api_key(self.store)
+                    self.reload()
+            self.action(f"{label} API key", "Set key", _set_k, "Stored with Windows DPAPI encryption in vault.db. Excluded from exports.")
+            self.action(f"Test {label}", "Check", _test_k, self.p.get("cloud_model", mod.DEFAULT_MODEL))
+            if mod.get_api_key(self.store):
+                self.action(f"Remove {label} API key", "Delete", _del_k, "", True)
         self.heading("MCP Servers (Model Context Protocol)")
         self.toggle("Enable MCP tools","mcp_enabled","Allow approved mcp_call steps to talk to local stdio MCP servers.")
         def add_mcp():
@@ -439,6 +489,18 @@ class Settings(QDialog):
         self.heading("Persona & Memory Files")
         self.info("Editable Markdown files loaded by Lumen's agent. Similar to Muse/Hermes Memory.md, Soul.md, Identity.md, User.md, and Interests.md.")
         self.action("Memory folder","Open",lambda:os.startfile(str(base)),str(base))
+        def run_curator():
+            import memory_curator
+            summary = memory_curator.curate_all(self.desk.directory, dry_run=True)
+            total_dupes = sum(v["removed_dupes"] for v in summary.values())
+            total_ph = sum(v["removed_placeholders"] for v in summary.values())
+            if not total_dupes and not total_ph:
+                QMessageBox.information(self, "Memory curator", "Your memory files are already clean (no duplicates or stale placeholders).")
+                return
+            if confirm(self, "Curate memory files", f"Remove {total_dupes} duplicate/near-duplicate line(s) and {total_ph} placeholder line(s) across MEMORY.md, USER.md, and INTERESTS.md?"):
+                memory_curator.curate_all(self.desk.directory, dry_run=False)
+                QMessageBox.information(self, "Memory curator", "Cleanup complete.")
+        self.action("Curate & dedupe","Run",run_curator,"Clean duplicate or near-duplicate entries across MEMORY.md, USER.md, and INTERESTS.md.")
         def edit_md(fname):
             dlg = QDialog(self)
             dlg.setWindowTitle(fname)

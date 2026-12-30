@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import re
+import time
 
 HOST = "generativelanguage.googleapis.com"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -67,27 +68,30 @@ def _require_key(api_key=None, store=None):
     return key
 
 
-def _request(method, path, body=None, api_key="", timeout=60):
-    conn = http.client.HTTPSConnection(HOST, 443, timeout=timeout)
-    try:
-        headers = {"x-goog-api-key": api_key}
-        payload = None
-        if body is not None:
-            payload = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        conn.request(method, path, body=payload, headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read(2_000_000)
-        if resp.status != 200:
-            detail = raw.decode("utf-8", errors="replace")[:300]
-            try:
-                err_msg = json.loads(detail).get("error", {}).get("message", detail)
-            except Exception:
-                err_msg = detail
-            raise RuntimeError(f"Gemini API returned {resp.status}: {err_msg}")
-        return json.loads(raw.decode("utf-8", errors="replace"))
-    finally:
-        conn.close()
+def _request(method, path, body=None, api_key="", timeout=60, retries=4):
+    for attempt in range(retries + 1):
+        conn = http.client.HTTPSConnection(HOST, 443, timeout=timeout)
+        try:
+            headers = {"x-goog-api-key": api_key}
+            payload = None
+            if body is not None:
+                payload = json.dumps(body).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read(2_000_000)
+            if resp.status in (429, 502, 503, 504) and attempt < retries:
+                text = raw.decode("utf-8", errors="replace")
+                m = re.search(r"retry in (\d+(?:\.\d+)?)s", text, re.I)
+                wait_s = min(20.0, max(2.0, float(m.group(1)) + 0.5)) if m else min(15.0, 3.0 * (attempt + 1))
+                time.sleep(wait_s)
+                continue
+            if resp.status != 200:
+                from model_errors import format_api_error
+                raise RuntimeError(format_api_error("Gemini API", resp.status, raw, secrets=(api_key,)))
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        finally:
+            conn.close()
 
 
 def _extract_text(data):
@@ -113,10 +117,18 @@ def list_models(api_key=None, store=None, timeout=10):
     return models
 
 
-def generate(prompt, model=DEFAULT_MODEL, api_key=None, store=None, structured=False, timeout=60):
+def _thinking_cfg(thinking_level):
+    lvl = str(thinking_level or "Default").strip().lower()
+    budgets = {"off": 0, "low": 1024, "medium": 4096, "high": 8192}
+    if lvl in budgets:
+        return {"thinkingConfig": {"thinkingBudget": budgets[lvl]}}
+    return {}
+
+
+def generate(prompt, model=DEFAULT_MODEL, api_key=None, store=None, structured=False, timeout=60, thinking_level=None):
     key = _require_key(api_key, store)
     model = _clean_model(model)
-    cfg = {"temperature": 0.1, "maxOutputTokens": 2048}
+    cfg = {"temperature": 0.1, "maxOutputTokens": 2048, **_thinking_cfg(thinking_level)}
     if structured:
         cfg["responseMimeType"] = "application/json"
     body = {
@@ -127,13 +139,13 @@ def generate(prompt, model=DEFAULT_MODEL, api_key=None, store=None, structured=F
     return _extract_text(data)
 
 
-def generate_stream(prompt, model=DEFAULT_MODEL, api_key=None, store=None, on_chunk=None, stop_event=None, timeout=60):
+def generate_stream(prompt, model=DEFAULT_MODEL, api_key=None, store=None, on_chunk=None, stop_event=None, timeout=60, thinking_level=None):
     """Stream text chunks from Gemini :streamGenerateContent?alt=sse."""
     key = _require_key(api_key, store)
     model = _clean_model(model)
     body = {
         "contents": [{"role": "user", "parts": [{"text": str(prompt)}]}],
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048},
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048, **_thinking_cfg(thinking_level)},
     }
     conn = http.client.HTTPSConnection(HOST, 443, timeout=timeout)
     parts = []
@@ -146,8 +158,9 @@ def generate_stream(prompt, model=DEFAULT_MODEL, api_key=None, store=None, on_ch
         )
         resp = conn.getresponse()
         if resp.status != 200:
-            raw = resp.read(200_000).decode("utf-8", errors="replace")
-            raise RuntimeError(f"Gemini API returned {resp.status}: {raw[:300]}")
+            from model_errors import format_api_error
+            raw = resp.read(200_000)
+            raise RuntimeError(format_api_error("Gemini API", resp.status, raw, secrets=(key,)))
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
@@ -198,7 +211,7 @@ def _to_gemini_tools(tools):
     return [{"functionDeclarations": decls}] if decls else None
 
 
-def chat_tools(messages, tools=None, model=DEFAULT_MODEL, api_key=None, store=None, timeout=60):
+def chat_tools(messages, tools=None, model=DEFAULT_MODEL, api_key=None, store=None, timeout=60, thinking_level=None):
     """Call Gemini with Ollama/OpenAI-style message & tool schemas."""
     key = _require_key(api_key, store)
     model = _clean_model(model)
@@ -238,16 +251,22 @@ def chat_tools(messages, tools=None, model=DEFAULT_MODEL, api_key=None, store=No
                             fn_name = calls[-1]
                             break
             fr_part = {"functionResponse": {"name": fn_name, "response": {"result": content}}}
+            img_b64 = msg.get("_gemini_image_b64")
             if contents and contents[-1]["role"] == "user" and any("functionResponse" in p for p in contents[-1]["parts"]):
                 contents[-1]["parts"].append(fr_part)
+                if img_b64:
+                    contents[-1]["parts"].append({"inlineData": {"mimeType": "image/png", "data": img_b64}})
             else:
-                contents.append({"role": "user", "parts": [fr_part]})
+                parts_u = [fr_part]
+                if img_b64:
+                    parts_u.append({"inlineData": {"mimeType": "image/png", "data": img_b64}})
+                contents.append({"role": "user", "parts": parts_u})
         else:
             contents.append({"role": "user", "parts": [{"text": content}]})
 
     body = {
         "contents": contents,
-        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048},
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048, **_thinking_cfg(thinking_level)},
     }
     if system_parts:
         body["systemInstruction"] = {"parts": system_parts}
